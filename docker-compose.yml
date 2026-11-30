@@ -1,7 +1,6 @@
 services:
   db_sources:
     image: mysql:8.0
-    #container_name: my-mysql-sources
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: sources_db
@@ -12,14 +11,13 @@ services:
       - ./sources_init.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
       test: [ "CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD || exit 1" ]
-      interval: 15s
+      interval: 10s
       timeout: 10s
-      retries: 30
-      start_period: 600s
+      retries: 20
+      start_period: 300s
 
   db_news:
     image: mysql:8.0
-    #container_name: my-mysql-news
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: news_db
@@ -30,14 +28,13 @@ services:
       - ./news_init.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
       test: [ "CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD || exit 1" ]
-      interval: 15s
+      interval: 10s
       timeout: 10s
-      retries: 30
-      start_period: 600s
+      retries: 20
+      start_period: 300s
 
   phpmyadmin:
     image: phpmyadmin
-    #container_name: my-phpmyadmin-compose
     environment:
       PMA_HOSTS: db_sources,db_news
       PMA_PORTS: 3306,3306
@@ -49,36 +46,42 @@ services:
       db_news:
         condition: service_healthy
 
-  parser:
-    build: .
-    #container_name: my-parser-compose
-    environment:
-      DB_SOURCES_HOST: db_sources
-      DB_SOURCES_PORT: 3306
-      DB_NEWS_HOST: db_news
-      DB_NEWS_PORT: 3306
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      API_URL: http://api:8077
-    depends_on:
-      db_sources:
-        condition: service_healthy
-      db_news:
-        condition: service_healthy
-      api:
-        condition: service_started
-
+  # 1. ЛЕГКИЙ API ДЛЯ ДАННЫХ
   api:
-    build: .
-    #container_name: my-parser-api
+    build: .  # Использует легкий Dockerfile
     entrypoint: uvicorn app.api.main:app --host 0.0.0.0 --port 8077
     ports:
       - "8077:8077"
     environment:
       DB_SOURCES_HOST: db_sources
-      DB_SOURCES_PORT: 3306
       DB_NEWS_HOST: db_news
-      DB_NEWS_PORT: 3306
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+    depends_on:
+      db_sources:
+        condition: service_healthy
+      db_news:
+        condition: service_healthy
+
+  # 2. ТЯЖЕЛЫЙ API ДЛЯ БРАУЗЕРА (RENDER)
+  render:
+    build:
+      context: .
+      dockerfile: Dockerfile.render  # Использует тяжелый Dockerfile
+    entrypoint: uvicorn app.api.render:app --host 0.0.0.0 --port 8078
+    ports:
+      - "8078:8078"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+
+  # 3. ПАРСЕР
+  parser:
+    build: .  # Использует легкий Dockerfile
+    entrypoint: python -u -m app.parser.main
+    environment:
+      DB_SOURCES_HOST: db_sources
+      DB_NEWS_HOST: db_news
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      API_URL: http://render:8078  # <-- ВАЖНО: Парсер теперь стучится на порт 8078!
     depends_on:
       db_sources:
         condition: service_healthy
