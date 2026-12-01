@@ -88,6 +88,30 @@ services:
       db_news:
         condition: service_healthy
 
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  worker:
+    build: .
+    entrypoint: python -u -m app.parser.worker
+    environment:
+      DB_SOURCES_HOST: db_sources
+      DB_NEWS_HOST: db_news
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      REDIS_URL: redis://redis:6379/0
+      API_URL: http://render:8078
+    depends_on:
+      - redis
+      - db_sources
+      - db_news
+
 volumes:
   db_sources_data:
   db_news_data:
+  redis_data:
+
+

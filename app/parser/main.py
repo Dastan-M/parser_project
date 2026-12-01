@@ -10,12 +10,20 @@ import trafilatura
 import feedparser
 from parsel import Selector
 from courlan import normalize_url
+import redis
+from rq import Queue
 
 from app.core.config import get_parse_interval
-from app.core.db import get_connection, url_exists, save_news_one
+from app.core.db import get_connection, url_exists
+from app.parser.tasks import parse_single_url  # <-- Импортируем нашу задачу
 
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-API_URL = os.getenv('API_URL', 'http://localhost:8077')
+API_URL = os.getenv('API_URL', 'http://localhost:8078')
+REDIS_URL = os.getenv('REDIS_URL', 'redis://redis:6379/0')
+
+# Подключаемся к Redis
+redis_conn = redis.from_url(REDIS_URL)
+q = Queue(connection=redis_conn)
 
 
 def fetch_html(url, use_browser=False):
@@ -81,13 +89,10 @@ def get_news_xpath(domain):
 
 def parse_rss(source_id, rss_url, cursor, db, use_browser, max_news=30):
     print(f'--- Начинаем парсинг RSS: {rss_url} ---')
-    # Скачиваем саму RSS-ленту тоже через нашу единую функцию!
     rss_xml = fetch_html(rss_url, use_browser)
-    if not rss_xml:
-        return 0, 0
+    if not rss_xml: return 0, 0
 
-    feed = feedparser.parse(rss_xml)  # Передаем текст, а не URL
-
+    feed = feedparser.parse(rss_xml)
     if not feed.entries:
         print(f'  ⚠️ RSS пустой: {rss_url}')
         return 0, 0
@@ -96,7 +101,6 @@ def parse_rss(source_id, rss_url, cursor, db, use_browser, max_news=30):
     for entry in feed.entries[:max_news]:
         title = (entry.get('title', '') or '').strip()
         link = (entry.get('link', '') or '').strip()
-        published = entry.get('published', '')
         if not title or not link: continue
 
         normalized = normalize_url(link.split('#')[0])
@@ -107,24 +111,17 @@ def parse_rss(source_id, rss_url, cursor, db, use_browser, max_news=30):
             skipped += 1
             continue
 
-        print(f'  [{inserted + 1}] Скачиваем: {title[:50]}...')
-        article_html = fetch_html(normalized, use_browser)  # Используем use_browser
-        if not article_html: continue
+        # ВМЕСТО СКАЧИВАНИЯ - КИДАЕМ В ОЧЕРЕДЬ!
+        q.enqueue(parse_single_url, source_id, title, normalized, use_browser, job_timeout='10m')
+        inserted += 1
 
-        content, published_date = extract_article(article_html)
-        if not published_date and published:
-            published_date = parse_date(published)
-
-        if save_news_one(cursor, db, source_id, title, normalized, url_hash, content, published_date):
-            inserted += 1
-        if inserted >= max_news: break
-
+    print(f"--- Отправлено в очередь (RSS): {inserted}, пропущено: {skipped} ---\n")
     return inserted, skipped
 
 
-def process_website(source_id, target_url, source_domain, cursor, db, use_browser, max_news=10):
+def process_website(source_id, target_url, source_domain, cursor, db, use_browser, max_news=15):
     print(f'--- Начинаем парсинг HTML: {target_url} ---')
-    html = fetch_html(target_url, use_browser)  # Используем use_browser
+    html = fetch_html(target_url, use_browser)
     if not html: return 0, 0
 
     selector = Selector(text=html)
@@ -152,13 +149,11 @@ def process_website(source_id, target_url, source_domain, cursor, db, use_browse
             skipped += 1
             continue
 
-        print(f'  [{inserted + 1}] Скачиваем: {title[:50]}...')
-        article_html = fetch_html(normalized, use_browser)  # Используем use_browser
-        if not article_html: continue
+        # ВМЕСТО СКАЧИВАНИЯ - КИДАЕМ В ОЧЕРЕДЬ!
+        q.enqueue(parse_single_url, source_id, title, normalized, use_browser, job_timeout='10m')
+        inserted += 1
 
-        content, published_date = extract_article(article_html)
-        if save_news_one(cursor, db, source_id, title, normalized, url_hash, content, published_date):
-            inserted += 1
+    print(f"--- Отправлено в очередь (HTML): {inserted}, пропущено: {skipped} ---\n")
     return inserted, skipped
 
 
@@ -181,7 +176,7 @@ def run_parser():
                 ins, skip = process_website(source_id, url, domain, cursor, db, use_browser)
             total_ins += ins
             total_skip += skip
-        print(f'✅ Итого: вставлено {total_ins}, пропущено {total_skip}')
+        print(f'✅ Итого: отправлено в очередь {total_ins}, пропущено {total_skip}')
     finally:
         cursor.close()
         db.close()

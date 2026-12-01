@@ -12,3 +12,5 @@ playwright-stealth==2.0.0
 sqlalchemy
 pymysql
 cryptography
+redis
+rq
